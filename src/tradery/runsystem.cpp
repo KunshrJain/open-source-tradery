@@ -278,7 +278,8 @@ void RunSystem::run() {
     std::wstring str;
 
     FileRuntimeStats runtimeStats(
-        _context->getSessionConfig()->getRuntimeStatsFile());
+        _context->getSessionConfig()->getRuntimeStatsFile(),
+        _context->getSessionConfig()->getSessionId());
 
     LOG1(log_debug, _context->getSessionConfig()->getSessionId(),
          "slippage value: " << _context->getSessionParams()->slippage);

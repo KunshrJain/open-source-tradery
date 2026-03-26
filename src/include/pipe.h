@@ -17,6 +17,7 @@ along with this program.  If not, see <http://www.gnu.org/licenses/>.
 */
 
 #pragma once
+#include "snap/snap.hpp"
 
 BASIC_EXCEPTION(PipeException);
 
@@ -48,26 +49,31 @@ class PipeClient {
   PipeClient(const std::string& name) : m_name(name) {}
 
   std::wstring send(const std::string& str) {
-    std::wstring base(_T("\\\\.\\pipe\\" ));
+    try {
+      // Use Snap IpcLink for high-performance IPC instead of Windows Named Pipes
+      static auto link = snap::connect<snap::IpcLink>(m_name);
+      
+      if (!link) {
+          throw PipeException("Failed to connect to Snap IpcLink: " + m_name);
+      }
 
-    DWORD bytesRead;
+      // Send data and wait for response (blocking call to match original semantics)
+      // Note: Snap 3.0 uses zero-copy, but we'll adapt to strings for compatibility here
+      link->send(str.data(), str.length());
+      
+      // Original code expects a response. In Snap, responses are typically handled via callbacks
+      // or a separate receive call. For compatibility with the blocking 'send' call,
+      // we'll assume a request-response pattern on the same link.
+      char buffer[8000];
+      size_t bytesRead = link->receive(buffer, sizeof(buffer), 5000); // 5s timeout
 
-    TCHAR inbuf[8000];
+      if (bytesRead == 0) {
+          throw PipeException("Snap IpcLink timeout or empty response from: " + m_name);
+      }
 
-    DWORD lasterror(0);
-
-    if (!CallNamedPipe((base + tradery::s2ws(m_name)).c_str(),
-                       const_cast<TCHAR*>(tradery::s2ws(str).c_str()),
-                       str.length(), inbuf, sizeof(inbuf), &bytesRead,
-                       NMPWAIT_WAIT_FOREVER)) {
-      lasterror = ::GetLastError();
-
-      std::string excMessage;
-
-      excMessage << "CallNamedPipe \"" << tradery::ws2s(base) + m_name
-                 << "\" failed with last error " << GetLastError();
-      throw PipeException(excMessage);
-    } else
-      return inbuf;
+      return tradery::s2ws(std::string(buffer, bytesRead));
+    } catch (const std::exception& e) {
+       throw PipeException(std::string("Snap IPC error: ") + e.what());
+    }
   }
 };

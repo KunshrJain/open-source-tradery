@@ -24,6 +24,9 @@ along with this program.  If not, see <http://www.gnu.org/licenses/>.
 #include "runtime_stats_impl.h"
 #include "SessionConfig.h"
 #include "SessionContext.h"
+#include <log.h>
+#include "snap/snap.hpp"
+#include <nlohmann/json.hpp>
 
 using namespace ::apache::thrift;
 using namespace ::apache::thrift::protocol;
@@ -164,6 +167,23 @@ class TraderyHandler : virtual public tradery_thrift_api::TraderyIf {
 
   virtual void getRuntimeStats(tradery_thrift_api::RuntimeStats& _return,
                                const tradery_thrift_api::ID& sessionId) {
+    try {
+        // Attempt to read stats from Snap SHM first (Fast Path)
+        auto statsLink = snap::connect<snap::ShmLink>(sessionId + "_stats");
+        if (statsLink) {
+            char buffer[8192];
+            size_t bytesRead = statsLink->receive(buffer, sizeof(buffer), 0); // Non-blocking
+            if (bytesRead > 0) {
+                std::string s(buffer, bytesRead);
+                nlohmann::json j = nlohmann::json::parse(s);
+                _return = RuntimeStatsImpl(j);
+                return;
+            }
+        }
+    } catch (...) {
+        // Fallback to legacy file-based stats if Snap fails or no data yet
+    }
+
     ConfigurationPtr config(::getConfig());
 
     SessionConfigPtr sessionConfig(
@@ -171,23 +191,16 @@ class TraderyHandler : virtual public tradery_thrift_api::TraderyIf {
 
     std::string runtimeStatsFile = sessionConfig->getRuntimeStatsFile();
     if (fileExists(runtimeStatsFile)) {
-      //			LOG1(log_info, sessionId, "stats file name: " <<
-      // runtimeStatsFile);
       std::ifstream rsf(runtimeStatsFile);
       std::stringstream rs_json;
       rs_json << rsf.rdbuf();
 
       std::string s(rs_json.str());
-      //			LOG1(log_debug, sessionId, "runtime stats file
-      // content: " << s);
       nlohmann::json j = nlohmann::json::parse(s);
       _return = RuntimeStatsImpl(j);
-
-      //			LOG1(log_info, sessionId, "RuntimeStatsImpl: "
-      //<< rs.toString());
     } else {
       LOG1(log_info, sessionId, "runtime stats file unavailable");
-      _return = RuntimeStatsImpl();
+      _return = RuntimeStatsImpl(sessionId);
     }
   }
 };

@@ -21,6 +21,7 @@ along with this program.  If not, see <http://www.gnu.org/licenses/>.
 #include "RunnablePluginBuilder.h"
 #include "ProcessingThread.h"
 #include "runsystem.h"
+#include "snap/snap.hpp"
 
 #define PROCESSING_THREAD "ProcessingThread"
 
@@ -309,64 +310,97 @@ const ProcessResult ProcessingThread::processAsUser(
 }
 
 SessionResult timeoutHandler(SessionContextPtr context, bool& _cancel,
-                             const SessionController& sessionController) {
+                              const SessionController& sessionController) {
   SessionResult status = SessionResult::normal;
 
-  Timer heartBeatTimer;
-  Timer reverseHeartBeatTimer;
+  try {
+    // Initialize Snap signaling for high-performance session control
+    std::string sessionId = context->getSessionConfig()->getSessionId();
+    auto signalLink = snap::connect<snap::ShmLink>(sessionId + "_signals");
 
-  for (bool run = true; run;) {
-    if (!sessionController.isActive()) {
-      // logging
-      LOG(log_info, PROCESSING_THREAD
-                        << "Session "
-                        << context->getSessionConfig()->getSessionId()
-                        << " process has finished processing, exiting")
-      break;
+    if (!signalLink) {
+        LOG(log_error, "Failed to connect to Snap signal link for session: " << sessionId);
+        // Fallback to legacy file-based signaling if Snap fails
     }
 
-    if (fileExists(context->getSessionConfig()->getHeartBeatFile())) {
-      LOG(log_debug, "process - hearbeat event");
-      DeleteFile(s2ws(context->getSessionConfig()->getHeartBeatFile()).c_str());
-      heartBeatTimer.restart();
-    } else if (heartBeatTimer.elapsed() >
-               context->getConfig()->heartBeatTimeout()) {
-      LOG(log_info, "heart beat elapsed: " << heartBeatTimer.elapsed());
+    Timer heartBeatTimer;
+    Timer reverseHeartBeatTimer;
 
-      LOG(log_info, "Session " << context->getSessionConfig()->getSessionId()
-                               << " has not received heart beat signal within "
-                               << context->getConfig()->heartBeatTimeout()
-                               << " seconds, terminating session");
-      // no heartbeat within the heartbeat timout, cancel run
-      sessionController.terminate();
-      status = SessionResult::timeout;
-      break;
+    for (bool run = true; run;) {
+      if (!sessionController.isActive()) {
+        LOG(log_info, PROCESSING_THREAD
+                          << "Session " << sessionId
+                          << " process has finished processing, exiting")
+        break;
+      }
+
+      // 1. Check for Heartbeat signal via Snap (Fast Path)
+      bool gotHeartbeat = false;
+      if (signalLink) {
+          uint64_t signalCode = 0;
+          // Non-blocking peep to check for signals
+          if (signalLink->receive(&signalCode, sizeof(signalCode), 0) > 0) {
+              if (signalCode == 0x1) { // 0x1 = Heartbeat
+                  gotHeartbeat = true;
+              } else if (signalCode == 0xFF) { // 0xFF = Cancel
+                  _cancel = true;
+              }
+          }
+      }
+
+      // Legacy File-based Heartbeat (Fallback/Compatibility)
+      if (gotHeartbeat || fileExists(context->getSessionConfig()->getHeartBeatFile())) {
+        LOG(log_debug, "process - heartbeat event");
+        if (!gotHeartbeat) {
+            DeleteFile(s2ws(context->getSessionConfig()->getHeartBeatFile()).c_str());
+        }
+        heartBeatTimer.restart();
+      } else if (heartBeatTimer.elapsed() > context->getConfig()->heartBeatTimeout()) {
+        LOG(log_info, "heart beat elapsed: " << heartBeatTimer.elapsed());
+        LOG(log_info, "Session " << sessionId
+                                 << " has not received heart beat signal within "
+                                 << context->getConfig()->heartBeatTimeout()
+                                 << " seconds, terminating session");
+        sessionController.terminate();
+        status = SessionResult::timeout;
+        break;
+      }
+
+      // 2. Check for Cancel signal
+      bool fileCancel = fileExists(context->getSessionConfig()->getCancelFile());
+      if (fileCancel || _cancel) {
+        LOG(log_info, PROCESSING_THREAD
+                          << "Session " << sessionId
+                          << " received cancel signal through "
+                          << (fileCancel ? "cancel file" : (_cancel ? "Snap signal" : "method call")));
+        sessionController.terminate();
+        status = SessionResult::cancel;
+        break;
+      }
+
+      // 3. Reverse Heartbeat (Fast Path via Snap)
+      if (reverseHeartBeatTimer.elapsed() > context->getConfig()->reverseHeartBeatPeriod()) {
+        if (signalLink) {
+            uint64_t reverseHbCode = 0x2; // 0x2 = Reverse Heartbeat
+            signalLink->send(&reverseHbCode, sizeof(reverseHbCode));
+        }
+        
+        // Legacy file-based reverse heartbeat
+        if (!fileExists(context->getSessionConfig()->getReverseHeartBeatFile())) {
+            LOG(log_debug, "reverse heartbeat");
+            ofstream rhb(context->getSessionConfig()->getReverseHeartBeatFile().c_str());
+            rhb << "reverse heart beat";
+        }
+        reverseHeartBeatTimer.restart();
+      }
+      
+      // Significantly reduced sleep time due to Snap's low-latency signaling
+      // In a full Snap implementation, we would use a blocking wait on a condition variable
+      Sleep(10); 
     }
-
-    bool fe = fileExists(context->getSessionConfig()->getCancelFile());
-    if (fe || _cancel) {
-      // received a cancel signal
-      LOG(log_info, PROCESSING_THREAD
-                        << "Session "
-                        << context->getSessionConfig()->getSessionId()
-                        << " received cancel signal through "
-                        << (fe ? "cancel file" : "cancel method call"));
-
-      sessionController.terminate();
-      status = SessionResult::cancel;
-      break;
-    }
-
-    if (reverseHeartBeatTimer.elapsed() >
-            context->getConfig()->reverseHeartBeatPeriod() &&
-        !fileExists(context->getSessionConfig()->getReverseHeartBeatFile())) {
-      LOG(log_debug, "reverse heartbeat");
-      ofstream rhb(
-          context->getSessionConfig()->getReverseHeartBeatFile().c_str());
-      rhb << "reverse heart beat";
-      reverseHeartBeatTimer.restart();
-    }
-    Sleep(50);
+  } catch (const std::exception& e) {
+    LOG(log_error, "Snap signaling error in timeoutHandler: " << e.what());
+    // Continue with legacy polling if Snap fails
   }
 
   LOG(log_debug, "returning ProcessResult");

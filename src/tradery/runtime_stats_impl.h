@@ -19,6 +19,7 @@ along with this program.  If not, see <http://www.gnu.org/licenses/>.
 #pragma once
 
 #include <Tradery.h>
+#include "snap/snap.hpp"
 
 #define DURATION "duration"
 #define TOTAL_BAR_COUNT "totalBarCount"
@@ -47,9 +48,18 @@ class RuntimeStatsImpl : public RuntimeStats,
   mutable Mutex _mutex;
 
   double _extraPct;
+  std::string _sessionId;
+  mutable std::unique_ptr<snap::ShmLink> _statsLink;
 
  public:
-  RuntimeStatsImpl() : _extraPct(0) { setStatus(RuntimeStatus::READY); }
+  RuntimeStatsImpl(const std::string& sessionId) : _extraPct(0), _sessionId(sessionId) {
+    setStatus(RuntimeStatus::READY);
+    try {
+        _statsLink = snap::connect<snap::ShmLink>(_sessionId + "_stats");
+    } catch (...) {
+        // Fallback to file-only if Snap fails
+    }
+  }
 
   RuntimeStatsImpl(const nlohmann::json& j) {
     __super::duration = j[DURATION].get<double>();
@@ -197,7 +207,13 @@ class RuntimeStatsImpl : public RuntimeStats,
     Lock lock(_mutex);
 
     nlohmann::json j = *this;
-    os << j.dump(4);
+    std::string statsJson = j.dump(4);
+    os << statsJson;
+    
+    // Broadcast stats via Snap SHM for real-time access
+    if (_statsLink) {
+        _statsLink->send(statsJson.data(), statsJson.length());
+    }
   }
 };
 
@@ -210,7 +226,8 @@ class FileRuntimeStats : public RuntimeStatsImpl {
   const std::string _fileName;
 
  public:
-  FileRuntimeStats(const std::string& fileName) : _fileName(fileName) {}
+  FileRuntimeStats(const std::string& fileName, const std::string& sessionId)
+      : RuntimeStatsImpl(sessionId), _fileName(fileName) {}
 
   void outputStats() const {
     if (_fileName.length() > 0) {
